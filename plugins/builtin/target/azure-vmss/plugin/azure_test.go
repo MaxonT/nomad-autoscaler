@@ -4,9 +4,16 @@
 package plugin
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute"
 	"github.com/hashicorp/nomad/api"
 	"github.com/stretchr/testify/assert"
@@ -143,5 +150,72 @@ func Test_idFromRemoteID(t *testing.T) {
 				assert.Equal(t, tc.expectedID, got, tc.name)
 			}
 		})
+	}
+}
+
+func TestSetupAzureClientCredentials(t *testing.T) {
+	for _, key := range []string{"ARM_TENANT_ID", "ARM_CLIENT_ID", "ARM_SUBSCRIPTION_ID", "ARM_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+	}
+	for _, tc := range []struct {
+		name      string
+		config    map[string]string
+		wantError bool
+	}{
+		{"system assigned identity", map[string]string{configKeySubscriptionID: "subscription"}, false},
+		{"user assigned identity", map[string]string{configKeySubscriptionID: "subscription", configKeyClientID: "client"}, false},
+		{"client secret", map[string]string{configKeySubscriptionID: "subscription", configKeyTenantID: "tenant", configKeyClientID: "client", configKeySecretKey: "secret"}, false},
+		{"incomplete client secret", map[string]string{configKeySubscriptionID: "subscription", configKeySecretKey: "secret"}, true},
+		{"missing subscription", map[string]string{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var plugin TargetPlugin
+			err := plugin.setupAzureClient(tc.config)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("setupAzureClient() error = %v, wantError %v", err, tc.wantError)
+			}
+			if err == nil && (plugin.vm == nil || plugin.vmss == nil || plugin.vmssVMs == nil) {
+				t.Fatal("Azure clients were not initialized")
+			}
+		})
+	}
+}
+
+func TestAzureCredentialManagedIdentity(t *testing.T) {
+	for _, clientID := range []string{"", "user-assigned-client"} {
+		t.Run(clientID, func(t *testing.T) {
+			requests := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.URL.Query().Get("client_id")
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"access_token":"test-token","expires_on":"%d","token_type":"Bearer"}`, time.Now().Add(time.Hour).Unix())
+			}))
+			defer server.Close()
+			t.Setenv("IDENTITY_ENDPOINT", server.URL)
+			t.Setenv("IDENTITY_HEADER", "test-header")
+			t.Setenv("IDENTITY_SERVER_THUMBPRINT", "")
+			t.Setenv("IMDS_ENDPOINT", "")
+			cred, err := azureCredential("", clientID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := cred.GetToken(context.Background(), policy.TokenRequestOptions{Scopes: []string{"https://management.azure.com/.default"}})
+			if err != nil || token.Token != "test-token" {
+				t.Fatalf("managed identity token = %q, error = %v", token.Token, err)
+			}
+			if got := <-requests; got != clientID {
+				t.Errorf("managed identity client ID = %q, want %q", got, clientID)
+			}
+		})
+	}
+}
+
+func TestAzureCredentialClientSecret(t *testing.T) {
+	cred, err := azureCredential("tenant", "client", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cred.(*azidentity.ClientSecretCredential); !ok {
+		t.Fatalf("credential = %T, want client-secret credential", cred)
 	}
 }

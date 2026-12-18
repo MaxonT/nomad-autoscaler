@@ -1,0 +1,37 @@
+name: managed identity regression
+on:
+  push:
+    branches: ["tmp/ci-*"]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify the regression fails on the base
+        shell: bash
+        run: |
+          set -uo pipefail
+          dir=plugins/builtin/target/azure-vmss/plugin
+          cp "$dir/azure.go" /tmp/azure-fixed.go
+          cp "$dir/azure_test.go" /tmp/azure-fixed-test.go
+          git show c14358cb3c4e8c3821654c396b906669e3738ddc:$dir/azure.go > "$dir/azure.go"
+          git show c14358cb3c4e8c3821654c396b906669e3738ddc:$dir/azure_test.go > "$dir/azure_test.go"
+          cp .github/nomad-baseline-test.txt "$dir/managed_identity_baseline_test.go"
+          go test -v -race -cover ./plugins/builtin/target/azure-vmss/plugin -run '^TestSetupAzureClientCredentials$' -tags '' 2>&1 | tee /tmp/baseline.log
+          result=${PIPESTATUS[0]}
+          cp /tmp/azure-fixed.go "$dir/azure.go"
+          cp /tmp/azure-fixed-test.go "$dir/azure_test.go"
+          rm "$dir/managed_identity_baseline_test.go"
+          test "$result" -ne 0
+          grep -F -- '--- FAIL: TestSetupAzureClientCredentials/system_assigned_identity' /tmp/baseline.log
+          grep -F -- '--- FAIL: TestSetupAzureClientCredentials/user_assigned_identity' /tmp/baseline.log
+      - name: Run focused tests on the fix
+        run: go test -v -race -cover ./plugins/builtin/target/azure-vmss/plugin -run '^(TestSetupAzureClientCredentials|TestAzureCredentialManagedIdentity|TestAzureCredentialClientSecret)$' -tags ''
+      - name: Run repository test command
+        run: make test

@@ -1,0 +1,32 @@
+package plugin
+
+import "testing"
+
+func TestSetupAzureClientCredentials(t *testing.T) {
+	for _, key := range []string{"ARM_TENANT_ID", "ARM_CLIENT_ID", "ARM_SUBSCRIPTION_ID", "ARM_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+	}
+	for _, tc := range []struct {
+		name      string
+		config    map[string]string
+		wantError bool
+	}{
+		{"system assigned identity", map[string]string{configKeySubscriptionID: "subscription"}, false},
+		{"user assigned identity", map[string]string{configKeySubscriptionID: "subscription", configKeyClientID: "client"}, false},
+		{"client secret", map[string]string{configKeySubscriptionID: "subscription", configKeyTenantID: "tenant", configKeyClientID: "client", configKeySecretKey: "secret"}, false},
+		{"incomplete client secret", map[string]string{configKeySubscriptionID: "subscription", configKeySecretKey: "secret"}, true},
+		{"missing subscription", map[string]string{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var plugin TargetPlugin
+			err := plugin.setupAzureClient(tc.config)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("setupAzureClient() error = %v, wantError %v", err, tc.wantError)
+			}
+			if err == nil && (plugin.vm == nil || plugin.vmss == nil || plugin.vmssVMs == nil) {
+				t.Fatal("Azure clients were not initialized")
+			}
+		})
+	}
+}
+
